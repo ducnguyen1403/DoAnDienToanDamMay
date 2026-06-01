@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Serverless Image Processor</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <style>
+        body { background-color: #f4f7f6; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; }
+        .upload-card { border: none; border-radius: 15px; box-shadow: 0 10px 30px rgba(0,0,0,0.05); }
+        .drop-zone { border: 2px dashed #0d6efd; border-radius: 10px; padding: 40px; background: #f8f9fa; cursor: pointer; transition: 0.3s; }
+        .drop-zone:hover { background: #e9ecef; }
+        .preview-img { max-width: 120px; max-height: 120px; object-fit: cover; border-radius: 8px; border: 1px solid #dee2e6; }
+    </style>
+</head>
+<body>
+
+<div class="container py-5">
+    <div class="row justify-content-center">
+        <div class="col-md-7">
+
+            <div class="card upload-card p-4 bg-white">
+                <div class="text-center mb-4">
+                    <h2 class="fw-bold text-dark">Serverless Image Processing System</h2>
+                    <p class="text-muted">Hệ thống xử lý ảnh bất đồng bộ qua S3 Event Trigger</p>
+                </div>
+
+                <div class="drop-zone text-center mb-3" id="drop-zone">
+                    <input type="file" id="file-input" multiple accept="image/*" class="d-none">
+                    <h5 class="text-secondary">Kéo thả hoặc Click để chọn nhiều ảnh xử lý cùng lúc</h5>
+                    <p class="text-warning fw-bold m-0" id="file-count"></p>
+                </div>
+
+                <button class="btn btn-success btn-lg w-100 fw-bold py-3 mb-4" id="upload-btn" disabled>
+                     Tải ảnh lên
+                </button>
+
+                <div id="result-section" class="d-none">
+                    <h5 class="fw-bold text-dark mb-3"> Kết quả xử lý từ hệ thống:</h5>
+                    <ul class="list-group shadow-sm" id="result-list"></ul>
+                </div>
+            </div>
+
+        </div>
+    </div>
+</div>
+
+<script>
+    const LOCALSTACK_URL = window.location.origin + "/localstack";
+    const fileInput = document.getElementById('file-input');
+    const dropZone = document.getElementById('drop-zone');
+    const fileCount = document.getElementById('file-count');
+    const uploadBtn = document.getElementById('upload-btn');
+    const resultSection = document.getElementById('result-section');
+    const resultList = document.getElementById('result-list');
+
+    let selectedFiles = [];
+
+    // Sự kiện Click và Kéo thả để chọn file
+    dropZone.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', handleFileSelect);
+    dropZone.addEventListener('dragover', (e) => { e.preventDefault(); dropZone.style.background = "#e9ecef"; });
+    dropZone.addEventListener('dragleave', () => dropZone.style.background = "#f8f9fa");
+    dropZone.addEventListener('drop', (e) => { e.preventDefault(); dropZone.style.background = "#f8f9fa"; fileInput.files = e.dataTransfer.files; handleFileSelect(); });
+
+    function handleFileSelect() {
+        selectedFiles = Array.from(fileInput.files);
+        if (selectedFiles.length > 0) {
+            fileCount.innerText = ` Đã chọn: ${selectedFiles.length} ảnh mẫu.`;
+            uploadBtn.disabled = false;
+        }
+    }
+
+    // Luồng xử lý chính khi bấm nút xử lý hàng loạt
+    uploadBtn.addEventListener('click', async () => {
+        uploadBtn.disabled = true;
+        uploadBtn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Đang tải ảnh lên Cloud S3...';
+        resultSection.classList.add('d-none');
+
+        try {
+            // 1. Thực hiện tải hàng loạt ảnh lên S3 Input Bucket thông qua proxy công cụ
+            for (const file of selectedFiles) {
+                await fetch(`${LOCALSTACK_URL}/image-input-bucket/${file.name}`, {
+                    method: 'PUT',
+                    body: file
+                });
+            }
+
+            // 2. Thay đổi nút bấm hiển thị trạng thái xử lý ngầm (đợi 3 giây để SQS kích hoạt Lambda)
+            let countdown = 3;
+            const timer = setInterval(() => {
+                if (countdown > 0) {
+                    uploadBtn.innerHTML = ` Cloud đang xử lý nền... Vui lòng đợi ${countdown}s`;
+                    countdown--;
+                } else {
+                    clearInterval(timer);
+                    // 3. Gọi hàm tự động kiểm tra Database nạp dữ liệu ra màn hình
+                    checkDatabaseResults();
+                }
+            }, 1000);
+
+        } catch (err) {
+            alert("Có lỗi xảy ra trong quá trình truyền dữ liệu lên S3!");
+            uploadBtn.disabled = false;
+            uploadBtn.innerText = "Tải ảnh lên";
+        }
+    });
+
+    // Hàm tự động quét DynamoDB và hiển thị kết quả trả về cho người dùng
+    async function checkDatabaseResults() {
+        uploadBtn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Đang đồng bộ kết quả xử lý...';
+
+        try {
+            const response = await fetch(`http://${window.location.hostname}:4566`, {
+                method: 'POST',
+                headers: {
+                    'X-Amz-Target': 'DynamoDB_20120810.Scan',
+                    'Content-Type': 'application/x-amz-json-1.0'
+                },
+                body: JSON.stringify({ TableName: 'ImageMetadata' })
+            });
+
+            const data = await response.json();
+            resultList.innerHTML = "";
+
+            if (!data.Items || data.Items.length === 0) {
+               resultList.innerHTML = '<li class="list-group-item text-muted">Chưa có dữ liệu trong DB.</li>';
+            } else {
+               resultList.innerHTML = data.Items.map(item => {
+                    // Kiểm tra và lấy đúng các trường dữ liệu thực tế từ DynamoDB
+                    const imageId = item.ImageId ? item.ImageId.S : 'Không rõ tên';
+                    const fileSize = item.FileSize ? (item.FileSize.N / 1024).toFixed(1) : '0';
+                    const status = item.Status ? item.Status.S : 'COMPLETED';
+                    const timeStr = item.ProcessedAt ? new Date(item.ProcessedAt.S).toLocaleTimeString('vi-VN') : 'Vừa xong';
+
+                    // Đường dẫn URL lấy ảnh đã được xử lý (Resize/Watermark) từ output bucket
+                    const processedImageUrl = `${LOCALSTACK_URL}/image-output-bucket/processed-${imageId}`;
+
+                    return `
+                        <li class="list-group-item d-flex flex-column mb-3 shadow-sm rounded p-3">
+                            <div class="d-flex justify-content-between align-items-center w-100 mb-2">
+                               <div>
+                                  <strong class="text-primary"> ${imageId}</strong><br>
+                                  <small class="text-muted">Dung lượng mới: ${fileSize} KB | Thời gian: ${timeStr}</small>
+                               </div>
+                               <span class="badge bg-success">${status}</span>
+                            </div>
+                            <div class="mt-2 bg-light p-2 rounded text-center">
+                                <small class="text-secondary d-block mb-1 text-start">➔ Ảnh thực tế sau xử lý nền:</small>
+                                <a href="${processedImageUrl}" target="_blank">
+                                    <img src="${processedImageUrl}" class="preview-img img-thumbnail" alt="Ảnh đã xử lý" onerror="this.onerror=null; this.parentNode.innerHTML='<span class=\"text-danger small\">Đang sinh URL ảnh kết quả...</span>';">
+                                </a>
+                            </div>
+                        </li>
+                    `;
+               }).join('');
+            }
+
+            // Hiển thị khung kết quả
+            resultSection.classList.remove('d-none');
+
+            // Reset lại nút bấm về trạng thái ban đầu
+            uploadBtn.disabled = false;
+            uploadBtn.innerText = "Tải ảnh lên";
+            fileCount.innerText = "";
+            selectedFiles = [];
+
+        } catch (err) {
+            console.error(err);
+            alert("Lỗi kết nối kiểm tra dữ liệu với DynamoDB!");
+            uploadBtn.disabled = false;
+            uploadBtn.innerText = " Tải ảnh lên";
+        }
+    }
+</script>
+</body>
+</html>
